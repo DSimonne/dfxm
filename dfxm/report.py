@@ -11,8 +11,10 @@ import numpy as np
 
 from dfxm.grain import (
     distribution_2d,
+    gnd_density_from_kam,
     grain_mask,
     interquartile,
+    kernel_average_misorientation,
     mosaicity_summary,
 )
 from dfxm.moments import axial_strain_from_two_theta, load_maps
@@ -310,3 +312,139 @@ def compare_with_darfix(path, darfix_grain_plot, output):
     fig.savefig(output, dpi=80)
     plt.close(fig)
     return medians
+
+
+def _binned_mean(image, factor):
+    """Mean over factor x factor blocks (NaN ignored)."""
+    if factor == 1:
+        return image
+    ny = image.shape[0] // factor * factor
+    nx = image.shape[1] // factor * factor
+    blocks = image[:ny, :nx].reshape(
+        ny // factor, factor, nx // factor, factor
+    )
+    with np.errstate(invalid="ignore"):
+        return np.nanmean(blocks, axis=(1, 3))
+
+
+def curvature_and_gnd(
+    paths,
+    labels,
+    magnification,
+    pixel_m,
+    binning,
+    burgers_m,
+    output,
+):
+    """
+    Tilt gradients (mu along rows, chi along columns, median profiles) and
+    the KAM-based GND estimate per condition, as one figure.
+
+    The gradients include an imaging-geometry term (a pixel off the
+    optical axis sees the objective at another angle) that is the same
+    for every condition measured with the same geometry: compare the
+    gradients between conditions, not their absolute values.
+
+    :param paths: moment files (mosaicity series)
+    :param labels: one label per file
+    :param magnification: ``"2x"`` or ``"10x"`` (mask rule)
+    :param pixel_m: effective pixel size (m)
+    :param binning: block size for the KAM step (pixels)
+    :param burgers_m: Burgers vector length (m)
+    :param output: PNG path
+    :return: list of dicts (gradients in rad/m, KAM in deg, rho in m^-2)
+    """
+    rows = []
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    for path, label in zip(paths, labels):
+        maps, _, _ = load_maps(path)
+        mask, _ = grain_mask(maps, magnification)
+        tilt_mu = np.where(mask, maps["com_mu"], np.nan)
+        tilt_chi = np.where(mask, maps["com_chi"], np.nan)
+        position = np.arange(mask.shape[0]) * pixel_m
+        with np.errstate(invalid="ignore"):
+            profile_mu = np.nanmedian(tilt_mu, axis=1)
+            profile_chi = np.nanmedian(tilt_chi, axis=0)
+        # keep rows/columns where the grain covers >= 25 % of the maximum
+        for profile, count in (
+            (profile_mu, mask.sum(axis=1)),
+            (profile_chi, mask.sum(axis=0)),
+        ):
+            profile[count < 0.25 * count.max()] = np.nan
+        gradients = []
+        for profile in (profile_mu, profile_chi):
+            valid = np.isfinite(profile)
+            slope = np.polyfit(position[valid], profile[valid], 1)[0]
+            gradients.append(np.deg2rad(slope))
+        binned_mask = _binned_mean(mask.astype(float), binning) > 0.99
+        kam = kernel_average_misorientation(
+            _binned_mean(tilt_mu, binning), binned_mask
+        )
+        kam_median = float(np.nanmedian(kam[binned_mask]))
+        rho = gnd_density_from_kam(kam_median, burgers_m, pixel_m * binning)
+        rows.append(
+            {
+                "label": label,
+                "dmu_drow": float(gradients[0]),
+                "dchi_dcolumn": float(gradients[1]),
+                "kam_mu": kam_median,
+                "rho_gnd": float(rho),
+                "step_m": pixel_m * binning,
+            }
+        )
+        centred_mu = profile_mu - np.nanmedian(profile_mu)
+        centred_chi = profile_chi - np.nanmedian(profile_chi)
+        axes[0].plot(position * 1e6, centred_mu, label=label)
+        axes[1].plot(position * 1e6, centred_chi, label=label)
+    x = np.arange(len(rows))
+    axes[2].bar(x, [r["rho_gnd"] for r in rows], color="tab:purple")
+    axes[2].set_xticks(x, [r["label"] for r in rows])
+    axes[2].set_ylabel(
+        f"GND estimate (m$^{{-2}}$), step {rows[0]['step_m'] * 1e6:.2f} um"
+    )
+    axes[0].set_xlabel("y (um)")
+    axes[0].set_ylabel(r"median $\Delta\mu$ along y (deg)")
+    axes[1].set_xlabel("x (um)")
+    axes[1].set_ylabel(r"median $\Delta\chi$ along x (deg)")
+    axes[0].legend(fontsize=8)
+    for ax in axes[:2]:
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(output, dpi=90)
+    plt.close(fig)
+    return rows
+
+
+def width_vs_spread(groups, output):
+    """
+    Local rocking width vs spread of tilts, one point per dataset.
+
+    Separates local disorder (high local width) from long-range rotation
+    (high spread, unchanged local width).
+
+    :param groups: dict ``name -> (paths, labels, magnification, marker)``
+    :param output: PNG path
+    """
+    fig, ax = plt.subplots(figsize=(6.5, 4.8))
+    for name, (paths, labels, magnification, marker) in groups.items():
+        points = [mosaicity_summary(p, magnification)[0] for p in paths]
+        x = [p["spread_mu"] for p in points]
+        y = [p["local_fwhm_mu"] for p in points]
+        ax.plot(x, y, marker, label=name, ms=8)
+        for xi, yi, label in zip(x, y, labels):
+            ax.annotate(
+                label,
+                (xi, yi),
+                fontsize=7,
+                xytext=(4, 3),
+                textcoords="offset points",
+            )
+    ax.set_xlabel(r"spread of $\mu$ tilt in the field (IQR, deg)")
+    ax.set_ylabel(r"local $\mu$ FWHM (median, deg)")
+    ax.set_xlim(left=0)
+    ax.set_ylim(bottom=0)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(output, dpi=100)
+    plt.close(fig)
