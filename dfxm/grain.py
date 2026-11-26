@@ -124,3 +124,47 @@ def strain_summary(path, magnification):
         "mask_fraction": mask.mean(),
     }
     return summary, maps, mask, strain
+
+
+def kernel_average_misorientation(tilt, mask):
+    """
+    Mean absolute tilt difference to the valid 3 x 3 neighbours.
+
+    Pal et al. 2025 (ChemRxiv 10.26434/chemrxiv-2025-xs83h, Eq. E2, PDF
+    p. 16); pixels with fewer than 2 valid neighbours are NaN.
+
+    :param tilt: per-pixel tilt map (deg), e.g. COM of mu
+    :param mask: boolean map of valid pixels
+    :return: KAM map (deg)
+    """
+    total = np.zeros(tilt.shape)
+    count = np.zeros(tilt.shape)
+    valid = mask & np.isfinite(tilt)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            shifted = np.roll(tilt, (dy, dx), axis=(0, 1))
+            shifted_valid = np.roll(valid, (dy, dx), axis=(0, 1))
+            pair = valid & shifted_valid
+            total[pair] += np.abs(tilt - shifted)[pair]
+            count[pair] += 1
+    with np.errstate(invalid="ignore", divide="ignore"):
+        kam = total / count
+    return np.where(count >= 2, kam, np.nan)
+
+
+def gnd_density_from_kam(kam_deg, burgers_m, step_m):
+    """
+    GND density estimate rho = 2 KAM / (b s) (Pal et al. 2025, Eq. E3).
+
+    A lower bound (statistically stored dislocations give no net
+    curvature) that depends on the step ``s`` and on the tilt noise:
+    compare conditions only at the same step and noise level.
+
+    :param kam_deg: kernel average misorientation (deg)
+    :param burgers_m: Burgers vector length (m)
+    :param step_m: pixel step of the tilt map (m)
+    :return: density (m^-2)
+    """
+    return 2 * np.deg2rad(kam_deg) / (burgers_m * step_m)

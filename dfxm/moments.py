@@ -22,7 +22,7 @@ import numpy as np
 
 
 class DFXMSeries:
-    """
+    r"""
     One DFXM rocking series (mosaicity or strain) read from BLISS files.
 
     :param master_file: BLISS sample master file (``ma6283_<sample>.h5``)
@@ -33,6 +33,11 @@ class DFXMSeries:
     :param detector: detector dataset in ``measurement``
     :param binning: square pixel binning applied on the fly (1 = none)
     :param roi: optional detector ROI ``(y0, y1, x0, x1)`` before binning
+    :param scan_pattern: regex for the scan names of the series, with one
+        optional group giving the scan order (a scan whose group did not
+        match counts as 1); default ``<series>_(\d+)\.1$``. Example for
+        BLISS datasets whose scans are ``<series>_1.1``,
+        ``<series>_0002_1.1``, ...: ``<series>_(?:(\d{4})_)?1\.1$``
     """
 
     def __init__(
@@ -44,8 +49,10 @@ class DFXMSeries:
         detector="pco_ff",
         binning=1,
         roi=None,
+        scan_pattern=None,
     ):
         self.master_file = master_file
+        self.scan_pattern = scan_pattern
         self.series = series
         self.outer_motor = outer_motor
         self.inner_motor = inner_motor
@@ -66,7 +73,11 @@ class DFXMSeries:
         series (outer motor not ``obpitch``) also the most common 2theta.
         Rejected scans are listed in ``self.skipped``.
         """
-        pattern = re.compile(re.escape(self.series) + r"_(\d+)\.1$")
+        if self.scan_pattern is None:
+            text = re.escape(self.series) + r"_(\d+)\.1$"
+        else:
+            text = self.scan_pattern
+        pattern = re.compile(text)
         candidates = []
         self.skipped = []
         with h5py.File(self.master_file, "r") as f:
@@ -88,7 +99,7 @@ class DFXMSeries:
                 n_frames = entry["measurement"][self.detector].shape[0]
                 candidates.append(
                     (
-                        int(match.group(1)),
+                        int(match.group(1) or 1),
                         name,
                         float(outer[0]),
                         n_frames,
