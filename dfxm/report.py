@@ -1,0 +1,312 @@
+"""
+Figures for DFXM charging/condition series built on dfxm.moments files.
+
+Each function takes moment files and labels (one per condition) and
+writes one PNG; nothing experiment-specific is hard coded.
+"""
+
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+
+from dfxm.grain import (
+    distribution_2d,
+    grain_mask,
+    interquartile,
+    mosaicity_summary,
+)
+from dfxm.moments import axial_strain_from_two_theta, load_maps
+
+
+def _masked(image, mask):
+    """Image with NaN outside the mask."""
+    return np.where(mask, image, np.nan)
+
+
+def _extent(shape, pixel_size_um):
+    """imshow extent in um for a detector image."""
+    ny, nx = shape
+    return [0, nx * pixel_size_um, 0, ny * pixel_size_um]
+
+
+def mosaicity_maps(
+    paths,
+    labels,
+    magnification,
+    pixel_size_um,
+    output,
+    tilt_range=0.08,
+    fwhm_range=(0.03, 0.25),
+):
+    """
+    Rows = conditions; columns = intensity + mask, tilts relative to the
+    grain median (mu, chi) and local mu FWHM.
+
+    :param paths: moment files (mosaicity series)
+    :param labels: one label per file
+    :param magnification: ``"2x"`` or ``"10x"`` (mask rule)
+    :param pixel_size_um: effective pixel size in the sample (um)
+    :param output: PNG path
+    :param tilt_range: colour limit of the tilt maps (deg)
+    :param fwhm_range: colour limits of the FWHM map (deg)
+    """
+    n = len(paths)
+    fig, axes = plt.subplots(n, 4, figsize=(15, 3.3 * n), squeeze=False)
+    titles = [
+        "intensity (log) + mask",
+        r"$\Delta\mu$ (deg)",
+        r"$\Delta\chi$ (deg)",
+        r"local FWHM $\mu$ (deg)",
+    ]
+    for row, (path, label) in enumerate(zip(paths, labels)):
+        maps, _, _ = load_maps(path)
+        mask, _ = grain_mask(maps, magnification)
+        extent = _extent(mask.shape, pixel_size_um)
+        tilt_mu = maps["com_mu"] - np.nanmedian(maps["com_mu"][mask])
+        tilt_chi = maps["com_chi"] - np.nanmedian(maps["com_chi"][mask])
+        ax = axes[row]
+        ax[0].imshow(
+            np.log10(maps["intensity"] + 1),
+            origin="lower",
+            cmap="gray",
+            extent=extent,
+        )
+        ax[0].contour(
+            mask,
+            [0.5],
+            colors="r",
+            linewidths=0.6,
+            extent=extent,
+        )
+        panels = [
+            (tilt_mu, "coolwarm", -tilt_range, tilt_range),
+            (tilt_chi, "coolwarm", -tilt_range, tilt_range),
+            (maps["fwhm_mu"], "viridis", *fwhm_range),
+        ]
+        for col, (image, cmap, vmin, vmax) in enumerate(panels, start=1):
+            shown = ax[col].imshow(
+                _masked(image, mask),
+                origin="lower",
+                cmap=cmap,
+                vmin=vmin,
+                vmax=vmax,
+                extent=extent,
+            )
+            fig.colorbar(shown, ax=ax[col], shrink=0.8)
+        ax[0].set_ylabel(f"{label}\ny (um)")
+        for col in range(4):
+            if row == 0:
+                ax[col].set_title(titles[col])
+            if row == n - 1:
+                ax[col].set_xlabel("x (um)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+
+
+def orientation_distributions(paths, labels, output, half_range=0.45):
+    """
+    Grain-integrated (chi, mu) intensity per condition, centred on its
+    own centre of mass (absolute angles change at every remount).
+
+    :param paths: moment files (mosaicity series)
+    :param labels: one label per file
+    :param output: PNG path
+    :param half_range: plotted half range around the COM (deg)
+    """
+    n = len(paths)
+    fig, axes = plt.subplots(1, n, figsize=(3.6 * n, 3.6), squeeze=False)
+    for ax, path, label in zip(axes[0], paths, labels):
+        _, distribution, _ = load_maps(path)
+        chi, mu, counts = distribution_2d(distribution)
+        chi_centre = np.sum(chi * counts.sum(1)) / counts.sum()
+        mu_centre = np.sum(mu * counts.sum(0)) / counts.sum()
+        ax.pcolormesh(
+            mu - mu_centre,
+            chi - chi_centre,
+            counts / counts.max(),
+            shading="nearest",
+            cmap="magma",
+        )
+        ax.set_xlim(-half_range, half_range)
+        ax.set_ylim(-half_range, half_range)
+        ax.set_aspect("equal")
+        ax.set_title(label)
+        ax.set_xlabel(r"$\mu$ - COM (deg)")
+    axes[0][0].set_ylabel(r"$\chi$ - COM (deg)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=90)
+    plt.close(fig)
+
+
+def width_trend(series, output):
+    """
+    Local width, spread of tilts and grain-integrated width per condition.
+
+    :param series: dict ``name -> (paths, labels, magnification)``
+    :param output: PNG path
+    :return: dict ``name -> list of summaries``
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
+    summaries = {}
+    styles = {"2x": "o-", "10x": "s--"}
+    for name, (paths, labels, magnification) in series.items():
+        rows = [mosaicity_summary(p, magnification)[0] for p in paths]
+        summaries[name] = rows
+        x = np.arange(len(rows))
+        for ax, motor in zip(axes, ["mu", "chi"]):
+            style = styles[magnification]
+            for key, colour, text in [
+                (f"local_fwhm_{motor}", "tab:blue", "local FWHM"),
+                (f"spread_{motor}", "tab:orange", "IQR of tilt"),
+                (f"global_fwhm_{motor}", "tab:green", "grain FWHM"),
+            ]:
+                ax.plot(
+                    x,
+                    [r[key] for r in rows],
+                    style,
+                    color=colour,
+                    label=f"{text} ({magnification})",
+                )
+            ax.set_xticks(x, labels)
+    for ax, motor in zip(axes, [r"$\mu$", r"$\chi$"]):
+        ax.set_ylabel(f"{motor} (deg)")
+        ax.set_ylim(bottom=0)
+        ax.grid(alpha=0.3)
+    axes[0].legend(fontsize=8, ncol=2)
+    fig.tight_layout()
+    fig.savefig(output, dpi=90)
+    plt.close(fig)
+    return summaries
+
+
+def geometric_two_theta_slope(pixel_size_m, sample_objective_m):
+    """
+    2theta change per detector row from the imaging geometry (deg/pixel).
+
+    A sample point at height h in the field reaches the objective centre
+    at an angle h / d1 from the optical axis, so the 2theta accepted for
+    that pixel shifts by pixel / d1 per row.
+
+    :param pixel_size_m: effective pixel size in the sample (m)
+    :param sample_objective_m: sample-objective distance d1 along the
+        diffracted beam (m)
+    """
+    return np.rad2deg(pixel_size_m / sample_objective_m)
+
+
+def strain_maps(
+    rows,
+    output,
+    strain_range=4e-4,
+):
+    """
+    Relative axial strain per condition, raw and after removing the
+    geometric 2theta term (computed, not fitted).
+
+    :param rows: list of ``(path, label, magnification, pixel_size_m,
+        sample_objective_m)``
+    :param output: PNG path
+    :param strain_range: colour limit of the strain maps
+    :return: list of dicts with the strain statistics per condition
+    """
+    n = len(rows)
+    fig, axes = plt.subplots(2, n, figsize=(3.6 * n, 6.6), squeeze=False)
+    statistics = []
+    for col, (path, label, magnification, pixel, d1) in enumerate(rows):
+        maps, _, _ = load_maps(path)
+        mask, _ = grain_mask(maps, magnification)
+        two_theta = maps["com_obpitch"]
+        row_index = np.indices(two_theta.shape)[0]
+        slope = geometric_two_theta_slope(pixel, d1)
+        centre_row = np.median(row_index[mask])
+        corrected = two_theta - slope * (row_index - centre_row)
+        raw_strain = axial_strain_from_two_theta(
+            two_theta, np.nanmedian(two_theta[mask])
+        )
+        strain = axial_strain_from_two_theta(
+            corrected, np.nanmedian(corrected[mask])
+        )
+        fit_rows, fit_cols = np.nonzero(mask)
+        design = np.c_[fit_rows, fit_cols, np.ones(fit_rows.size)]
+        fitted, *_ = np.linalg.lstsq(design, two_theta[mask], rcond=None)
+        statistics.append(
+            {
+                "label": label,
+                "two_theta_reference": float(np.nanmedian(two_theta[mask])),
+                "raw_iqr": float(interquartile(raw_strain[mask])),
+                "corrected_iqr": float(interquartile(strain[mask])),
+                "fitted_slope": float(fitted[0]),
+                "geometric_slope": float(slope),
+                "local_fwhm_two_theta": float(
+                    np.nanmedian(maps["fwhm_obpitch"][mask])
+                ),
+            }
+        )
+        extent = _extent(mask.shape, pixel * 1e6)
+        for row, image in enumerate([raw_strain, strain]):
+            limit = strain_range * (2 if row == 0 else 1)
+            shown = axes[row][col].imshow(
+                _masked(image * 1e4, mask),
+                origin="lower",
+                cmap="coolwarm",
+                vmin=-limit * 1e4,
+                vmax=limit * 1e4,
+                extent=extent,
+            )
+            fig.colorbar(shown, ax=axes[row][col], shrink=0.8)
+        axes[0][col].set_title(label)
+        axes[1][col].set_xlabel("x (um)")
+    axes[0][0].set_ylabel("raw  $\\epsilon$ x 1e4\ny (um)")
+    axes[1][0].set_ylabel("geometry removed\n$\\epsilon$ x 1e4, y (um)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return statistics
+
+
+def compare_with_darfix(path, darfix_grain_plot, output):
+    """
+    Side by side: streamed moments vs a darfix GrainPlot.h5 (mu COM,
+    chi COM, mu FWHM) on the same grain mask.
+
+    :param path: moment file of the same mosaicity series
+    :param darfix_grain_plot: darfix ``GrainPlot.h5``
+    :param output: PNG path
+    :return: dict of grain medians (deg) for both
+    """
+    maps, _, _ = load_maps(path)
+    mask, _ = grain_mask(maps, "2x")
+    with h5py.File(darfix_grain_plot, "r") as f:
+        entry = f["entry"]
+        darfix = {
+            "com_mu": entry["mu/Center of mass/Center of mass"][()],
+            "com_chi": entry["chi/Center of mass/Center of mass"][()],
+            "fwhm_mu": entry["mu/FWHM/FWHM"][()],
+        }
+        n_chi_darfix = entry["Orientation distribution/key/data"].shape[0]
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7.5))
+    medians = {"n_chi_darfix": n_chi_darfix}
+    for col, key in enumerate(["com_mu", "com_chi", "fwhm_mu"]):
+        mine = _masked(maps[key], mask)
+        theirs = _masked(darfix[key], mask)
+        limits = np.nanpercentile(mine, [2, 98])
+        if key == "fwhm_mu":
+            limits = [0, np.nanpercentile(theirs, 98)]
+        for row, image in enumerate([mine, theirs]):
+            shown = axes[row][col].imshow(
+                image,
+                origin="lower",
+                cmap="viridis",
+                vmin=limits[0],
+                vmax=limits[1],
+            )
+            fig.colorbar(shown, ax=axes[row][col], shrink=0.8)
+        axes[0][col].set_title(key.replace("_", " "))
+        medians[key] = (float(np.nanmedian(mine)), float(np.nanmedian(theirs)))
+    axes[0][0].set_ylabel("streamed moments\n(this work)")
+    axes[1][0].set_ylabel("darfix 2.3")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return medians

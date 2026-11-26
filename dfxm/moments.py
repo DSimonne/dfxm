@@ -13,6 +13,7 @@ thresholded counts, as in darfix (Garriga Ferrer et al. 2023,
 J. Synchrotron Rad. 30, 527).
 """
 
+import datetime
 import re
 
 import h5py
@@ -111,6 +112,20 @@ class DFXMSeries:
                 continue
             scans.append((number, name, outer))
         return scans
+
+    def time_window(self):
+        """First start and last end time (datetimes) of the scans used."""
+        starts = []
+        ends = []
+        with h5py.File(self.master_file, "r") as f:
+            for _, name, _ in self.scans:
+                for key, values in [
+                    ("start_time", starts),
+                    ("end_time", ends),
+                ]:
+                    stamp = f[name][key][()].decode()[:19]
+                    values.append(datetime.datetime.fromisoformat(stamp))
+        return min(starts), max(ends)
 
     @property
     def outer_values(self):
