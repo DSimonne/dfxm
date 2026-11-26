@@ -1,6 +1,7 @@
 """Checks of the grain statistics and the geometric 2theta term."""
 
 import numpy as np
+
 from dfxm.grain import (
     gnd_density_from_kam,
     interquartile,
