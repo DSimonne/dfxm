@@ -448,3 +448,107 @@ def width_vs_spread(groups, output):
     fig.tight_layout()
     fig.savefig(output, dpi=100)
     plt.close(fig)
+
+
+def layer_sections(
+    stack_path,
+    pixel_um,
+    output,
+    band_half_width=15,
+    tilt_range=0.15,
+    fwhm_range=(0.02, 0.25),
+    strain_pixel_m=None,
+    sample_objective_m=None,
+):
+    """
+    Sections (layer motor vs detector column) of a layer stack, taken as
+    the median over the rows of the line image around its brightest row.
+
+    Panels: log intensity, then either mu tilt and mu FWHM (mosaicity
+    stack) or axial strain (strain stack, ``strain_pixel_m`` given, with
+    the geometric 2theta term pixel/d1 per row removed).
+
+    :param stack_path: file written by ``scripts/run_layer_stack.py``
+    :param pixel_um: effective pixel size along the columns (um)
+    :param output: PNG path
+    :param band_half_width: rows kept on each side of the brightest row
+    :param tilt_range: colour limit of the tilt section (deg)
+    :param fwhm_range: colour limits of the FWHM section (deg)
+    :param strain_pixel_m: pixel size (m) for the geometric 2theta term;
+        None for a mosaicity stack
+    :param sample_objective_m: sample-objective distance d1 (m)
+    :return: dict of section statistics
+    """
+    with h5py.File(stack_path, "r") as f:
+        positions = f["layer_positions"][()] * 1e3
+        intensity = f["maps/intensity"][()]
+        peak = f["maps/peak_counts"][()]
+        strain_stack = strain_pixel_m is not None
+        if strain_stack:
+            centre = f["maps/com_obpitch"][()]
+        else:
+            centre = f["maps/com_mu"][()]
+            width = f["maps/fwhm_mu"][()]
+    row_profile = intensity.sum(axis=(0, 2))
+    brightest = int(np.argmax(row_profile))
+    band = slice(brightest - band_half_width, brightest + band_half_width)
+    mask = peak > np.percentile(peak, 50)
+    extent = [
+        0,
+        intensity.shape[2] * pixel_um,
+        positions.min(),
+        positions.max(),
+    ]
+
+    def section(stack):
+        with np.errstate(invalid="ignore"):
+            return np.nanmedian(np.where(mask, stack, np.nan)[:, band], axis=1)
+
+    panels = [(np.log10(intensity[:, band].sum(axis=1) + 1), "gray", None)]
+    statistics = {"brightest_row": brightest}
+    if strain_stack:
+        rows = np.arange(intensity.shape[1])[None, :, None]
+        slope = geometric_two_theta_slope(strain_pixel_m, sample_objective_m)
+        corrected = centre - slope * (rows - brightest)
+        two_theta = section(corrected)
+        strain = axial_strain_from_two_theta(
+            two_theta, np.nanmedian(two_theta)
+        )
+        statistics["strain_iqr"] = float(interquartile(strain))
+        panels.append((strain * 1e4, "coolwarm", (-3, 3)))
+        titles = ["log intensity", r"axial strain $\times 10^4$"]
+    else:
+        tilt = section(centre)
+        tilt = tilt - np.nanmedian(tilt)
+        statistics["tilt_iqr"] = float(interquartile(tilt))
+        statistics["fwhm_median"] = float(np.nanmedian(section(width)))
+        panels.append((tilt, "coolwarm", (-tilt_range, tilt_range)))
+        panels.append((section(width), "viridis", fwhm_range))
+        titles = [
+            "log intensity",
+            r"$\Delta\mu$ (deg)",
+            r"FWHM $\mu$ (deg)",
+        ]
+    fig, axes = plt.subplots(
+        len(panels), 1, figsize=(12, 2.6 * len(panels)), squeeze=False
+    )
+    for ax, (image, cmap, limits), title in zip(axes[:, 0], panels, titles):
+        kwargs = (
+            {} if limits is None else {"vmin": limits[0], "vmax": limits[1]}
+        )
+        shown = ax.imshow(
+            image,
+            aspect="auto",
+            origin="lower",
+            cmap=cmap,
+            extent=extent,
+            **kwargs,
+        )
+        fig.colorbar(shown, ax=ax, shrink=0.9)
+        ax.set_title(title)
+        ax.set_ylabel("layer motor (um)")
+    axes[-1, 0].set_xlabel("x (um)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return statistics
