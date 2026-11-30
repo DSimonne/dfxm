@@ -128,3 +128,29 @@ def test_orientation_clusters_finds_two_domains():
     )
     assert result["k"] == 2
     np.testing.assert_allclose(sorted(result["fractions"]), [0.5, 0.5])
+
+
+def test_register_on_features_recovers_shift():
+    """A textured image shifted by (5, -7) is registered back."""
+    from dfxm.grain import register_on_features
+
+    rng = np.random.default_rng(3)
+    base = np.exp(rng.normal(0, 1, (300, 300)))
+    moved = np.roll(base, (5, -7), axis=(0, 1))
+    shift, after, _ = register_on_features(base, moved, (20, 280, 20, 280))
+    np.testing.assert_allclose(shift, [-5, 7], atol=0.5)
+    assert after > 0.9
+
+
+def test_repeat_noise_separates_smooth_and_pixel():
+    """Pixel noise sigma 0.01 plus a smooth ramp: both recovered."""
+    from dfxm.grain import repeat_noise
+
+    rng = np.random.default_rng(4)
+    shape = (200, 200)
+    ramp = np.linspace(0, 1, 200)[None, :] * np.ones(shape)
+    a = {"m": rng.normal(0, 0.01, shape) + ramp}
+    b = {"m": rng.normal(0, 0.01, shape)}
+    result = repeat_noise(a, b, np.ones(shape, bool), "m")
+    np.testing.assert_allclose(result["pixel_sigma"], 0.01, rtol=0.15)
+    assert result["smooth_iqr"] > 0.3

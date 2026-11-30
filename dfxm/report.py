@@ -19,6 +19,7 @@ from dfxm.grain import (
     interquartile,
     kernel_average_misorientation,
     mosaicity_summary,
+    register_on_features,
 )
 from dfxm.layers import (
     column_projection,
@@ -818,5 +819,167 @@ def state_statistics(
     axes[2].legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(output, dpi=90)
+    plt.close(fig)
+    return rows
+
+
+def registered_changes(
+    path_before,
+    path_after,
+    magnification,
+    pixel_um,
+    crop,
+    output,
+    tilt_range=0.06,
+    width_range=0.08,
+):
+    """
+    Pixel-by-pixel changes between two states measured without a remount.
+
+    Registers the second state on internal features
+    (``grain.register_on_features``), then maps the change of the tilts
+    (median removed: a rigid rotation of the whole crystal is not
+    local) and of the local widths.
+
+    :param path_before: moment file of the first state
+    :param path_after: moment file of the second state
+    :param magnification: ``"2x"`` or ``"10x"`` (mask rule)
+    :param pixel_um: effective pixel size (um)
+    :param crop: (y0, y1, x0, x1) used for the registration
+    :param output: PNG path
+    :param tilt_range: colour limit of the tilt changes (deg)
+    :param width_range: colour limit of the width changes (deg)
+    :return: dict: shift, correlation after/before, rigid rotation
+        (median changes), spread of the local changes
+    """
+    from scipy.ndimage import shift as shift_image
+
+    before, _, _ = load_maps(path_before)
+    after, _, _ = load_maps(path_after)
+    mask_before, _ = grain_mask(before, magnification)
+    mask_after, _ = grain_mask(after, magnification)
+    shift, correlation, correlation_before = register_on_features(
+        before["intensity"], after["intensity"], crop
+    )
+
+    def moved(image, order=1):
+        return shift_image(
+            np.nan_to_num(image), shift, order=order, mode="constant"
+        )
+
+    both = mask_before & (moved(mask_after.astype(float), 0) > 0.5)
+    result = {
+        "shift": [float(s) for s in shift],
+        "correlation": correlation,
+        "correlation_unshifted": correlation_before,
+        "common_fraction": float(both.sum() / mask_before.sum()),
+    }
+    panels = []
+    for key in ["com_mu", "com_chi", "fwhm_mu", "fwhm_chi"]:
+        change = moved(np.where(mask_after, after[key], 0)) - before[key]
+        change = np.where(both, change, np.nan)
+        median = float(np.nanmedian(change))
+        if key.startswith("com"):
+            change = change - median
+            result[f"rigid_{key}"] = median
+        else:
+            result[f"median_{key}"] = median
+        result[f"iqr_{key}"] = float(interquartile(change))
+        panels.append((key, change))
+    extent = _extent(both.shape, pixel_um)
+    fig, axes = plt.subplots(1, 4, figsize=(20, 4.6))
+    titles = {
+        "com_mu": r"$\Delta\mu$ (rigid part removed)",
+        "com_chi": r"$\Delta\chi$ (rigid part removed)",
+        "fwhm_mu": r"$\Delta$ FWHM $\mu$",
+        "fwhm_chi": r"$\Delta$ FWHM $\chi$",
+    }
+    for ax, (key, change) in zip(axes, panels):
+        limit = tilt_range if key.startswith("com") else width_range
+        cmap = "coolwarm" if key.startswith("com") else "PuOr_r"
+        shown = ax.imshow(
+            change,
+            origin="lower",
+            cmap=cmap,
+            vmin=-limit,
+            vmax=limit,
+            extent=extent,
+        )
+        fig.colorbar(shown, ax=ax, shrink=0.8, label="deg")
+        ax.set_title(titles[key])
+        ax.set_xlabel("x (um)")
+    axes[0].set_ylabel("y (um)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return result
+
+
+def peak_count_maps(peak_paths, moment_paths, labels, output, binning=4):
+    """
+    Pixels whose rocking curve holds several peaks, per state, next to
+    the local width (binned like the peak counts).
+
+    :param peak_paths: files with ``n_peaks``, ``separation_steps``,
+        ``mask`` (from ``grain.count_rocking_peaks`` on a binned stack)
+    :param moment_paths: moment files of the same states (full resolution)
+    :param labels: one label per state
+    :param output: PNG path
+    :param binning: binning of the peak counts
+    :return: list of dicts: multi-peak fraction, broad fraction (FWHM mu
+        > 0.1 deg), multi-peak fraction among broad and narrow pixels,
+        median separation (steps)
+    """
+    rows = []
+    n = len(peak_paths)
+    fig, axes = plt.subplots(2, n, figsize=(4.6 * n, 8), squeeze=False)
+    for col, (peaks, moments, label) in enumerate(
+        zip(peak_paths, moment_paths, labels)
+    ):
+        with h5py.File(peaks, "r") as f:
+            n_peaks = f["n_peaks"][()]
+            separation = f["separation_steps"][()]
+            mask = f["mask"][()]
+        maps, _, _ = load_maps(moments)
+        width = _binned_mean(maps["fwhm_mu"], binning)
+        width = width[: mask.shape[0], : mask.shape[1]]
+        multi = mask & (n_peaks >= 2)
+        broad = mask & (width > 0.1)
+        narrow = mask & ~broad
+        rows.append(
+            {
+                "label": label,
+                "multi_fraction": float(multi.sum() / mask.sum()),
+                "broad_fraction": float(broad.sum() / mask.sum()),
+                "multi_given_broad": float(
+                    (multi & broad).sum() / max(broad.sum(), 1)
+                ),
+                "multi_given_narrow": float(
+                    (multi & narrow).sum() / max(narrow.sum(), 1)
+                ),
+                "median_separation_steps": float(
+                    np.nanmedian(separation[multi])
+                ),
+            }
+        )
+        axes[0][col].imshow(
+            np.where(mask, np.minimum(n_peaks, 3), np.nan),
+            origin="lower",
+            cmap="viridis",
+            vmin=1,
+            vmax=3,
+            interpolation="nearest",
+        )
+        axes[0][col].set_title(f"{label}: peaks per pixel (1, 2, 3+)")
+        shown = axes[1][col].imshow(
+            np.where(mask, width, np.nan),
+            origin="lower",
+            vmin=0.03,
+            vmax=0.25,
+        )
+        fig.colorbar(shown, ax=axes[1][col], shrink=0.8, label="deg")
+        axes[1][col].set_title("local FWHM $\\mu$")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
     plt.close(fig)
     return rows

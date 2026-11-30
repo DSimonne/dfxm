@@ -343,3 +343,88 @@ def orientation_clusters(
         "means": best.means_,
         "fractions": fractions / fractions.sum(),
     }
+
+
+def register_on_features(
+    intensity_reference,
+    intensity_moving,
+    crop,
+    high_pass=30,
+):
+    """
+    Shift that registers two intensity maps on their internal features.
+
+    Log intensity minus a Gaussian-smoothed copy (removes the beam
+    footprint and smooth vignetting), normalised, inside ``crop``; phase
+    cross-correlation. The correlation coefficient after the shift says
+    whether the registration is meaningful (between remounts the internal
+    contrast can change too much: coefficients ~0.2 are not).
+
+    :param intensity_reference: integrated intensity map of the reference
+    :param intensity_moving: map to register onto the reference
+    :param crop: (y0, y1, x0, x1) inside both grains
+    :param high_pass: Gaussian sigma of the removed background (pixels)
+    :return: shift (dy, dx) to apply to the moving map, correlation
+        coefficient after and before the shift
+    """
+    from scipy.ndimage import gaussian_filter
+    from skimage.registration import phase_cross_correlation
+
+    def prepare(image):
+        log = np.log10(np.clip(image, 0, None) + 1)
+        detail = log - gaussian_filter(log, high_pass)
+        y0, y1, x0, x1 = crop
+        detail = detail[y0:y1, x0:x1]
+        return (detail - detail.mean()) / detail.std()
+
+    reference = prepare(intensity_reference)
+    moving = prepare(intensity_moving)
+    shift, _, _ = phase_cross_correlation(
+        reference, moving, upsample_factor=4, normalization=None
+    )
+    rolled = np.roll(moving, tuple(np.round(shift).astype(int)), axis=(0, 1))
+    border = slice(50, -50)
+    after = np.corrcoef(
+        reference[border, border].ravel(), rolled[border, border].ravel()
+    )[0, 1]
+    before = np.corrcoef(reference.ravel(), moving.ravel())[0, 1]
+    return shift, float(after), float(before)
+
+
+def repeat_noise(maps_a, maps_b, mask, key, smooth=20):
+    """
+    Noise of a moment map from two repeated measurements.
+
+    The difference of the two maps (median removed) is split into a
+    smooth part (Gaussian, ``smooth`` pixels: drift, range effects) and a
+    pixel-scale residual. Returns the IQR of the smooth part and the
+    per-map pixel noise sigma = IQR(residual) / 1.349 / sqrt(2), taken
+    at least 2 x ``smooth`` pixels inside the mask (edge effects).
+
+    :param maps_a: moment maps of the first measurement
+    :param maps_b: moment maps of the repeat
+    :param mask: pixels valid in both
+    :param key: map name
+    :param smooth: Gaussian sigma of the smooth part (pixels)
+    :return: dict with ``smooth_iqr``, ``pixel_sigma``, ``median_offset``
+    """
+    from scipy.ndimage import binary_erosion, gaussian_filter
+
+    difference = np.where(mask, maps_a[key] - maps_b[key], np.nan)
+    offset = np.nanmedian(difference)
+    difference = difference - offset
+    weight = gaussian_filter(mask.astype(float), smooth)
+    smooth_part = gaussian_filter(np.nan_to_num(difference), smooth)
+    smooth_part = smooth_part / np.maximum(weight, 1e-3)
+    # pixel statistics away from the mask edge (smoothing edge effects)
+    core = binary_erosion(mask, iterations=2 * smooth)
+    if not core.any():
+        core = mask
+    residual = np.where(core, difference - smooth_part, np.nan)
+    return {
+        "smooth_iqr": float(
+            interquartile(np.where(mask, smooth_part, np.nan))
+        ),
+        "pixel_sigma": float(interquartile(residual) / 1.349 / np.sqrt(2)),
+        "median_offset": float(offset),
+    }
