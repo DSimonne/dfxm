@@ -43,3 +43,24 @@ def test_kam_of_linear_gradient():
     np.testing.assert_allclose(kam[5, 5], 6 * gradient / 8)
     rho = gnd_density_from_kam(kam[5, 5], 2.48e-10, 1e-6)
     assert rho > 0
+
+
+def test_column_projection_ignores_vertical_shift():
+    """A row shift of the signal does not change the column moment."""
+    from dfxm.layers import column_projection
+
+    intensity = np.zeros((1, 10, 3))
+    intensity[0, 2:4] = 1.0
+    shifted = np.roll(intensity, 4, axis=1)
+    com = np.full(intensity.shape, 5.0)
+    first = column_projection({"intensity": intensity, "c": com}, "c")
+    second = column_projection({"intensity": shifted, "c": com}, "c")
+    np.testing.assert_allclose(first, second)
+
+
+def test_sample_axes_foreshortening():
+    """One row is pixel / tan(2 theta) along the beam."""
+    from dfxm.layers import sample_axes
+
+    _, along, _ = sample_axes((2, 3, 4), [0.0, 0.01], 1.0, 45.0, 0)
+    np.testing.assert_allclose(along, [0.0, 1.0, 2.0])

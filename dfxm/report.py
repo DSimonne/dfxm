@@ -17,6 +17,12 @@ from dfxm.grain import (
     kernel_average_misorientation,
     mosaicity_summary,
 )
+from dfxm.layers import (
+    column_projection,
+    line_row_profile,
+    load_stack,
+    sample_axes,
+)
 from dfxm.moments import axial_strain_from_two_theta, load_maps
 
 
@@ -548,6 +554,167 @@ def layer_sections(
         ax.set_title(title)
         ax.set_ylabel("layer motor (um)")
     axes[-1, 0].set_xlabel("x (um)")
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return statistics
+
+
+def layer_volume_slices(
+    stack_path,
+    pixel_um,
+    two_theta_deg,
+    output,
+    layers=None,
+    along_beam_limit=None,
+    tilt_range=0.1,
+    fwhm_range=(0.02, 0.15),
+    peak_percentile=40,
+):
+    """
+    Slices of a transmission layer stack in sample coordinates: for a few
+    layers, tilt and width maps (transverse vs along the beam, rows scaled
+    by pixel / tan(2 theta), see ``dfxm.layers``).
+
+    :param stack_path: file written by ``scripts/run_layer_stack.py``
+    :param pixel_um: effective pixel size (um)
+    :param two_theta_deg: scattering angle (deg)
+    :param output: PNG path
+    :param layers: layer indices to show (default three, evenly spaced)
+    :param along_beam_limit: half range shown along the beam (um)
+    :param tilt_range: colour limit of the tilt maps (deg)
+    :param fwhm_range: colour limits of the width maps (deg)
+    :param peak_percentile: pixels below this percentile of the peak
+        counts are masked
+    :return: dict with the along-beam extent of the line (um, 5 % level)
+    """
+
+    maps, positions, _ = load_stack(
+        stack_path, ["intensity", "com_mu", "fwhm_mu", "peak_counts"]
+    )
+    profile = line_row_profile(maps)
+    centre = int(np.argmax(profile))
+    z, along, transverse = sample_axes(
+        maps["intensity"].shape,
+        positions,
+        pixel_um,
+        two_theta_deg,
+        centre_row=centre,
+    )
+    lit = np.nonzero(profile > 0.05 * profile.max())[0]
+    mask = maps["peak_counts"] > np.percentile(
+        maps["peak_counts"], peak_percentile
+    )
+    tilt = np.where(mask, maps["com_mu"], np.nan)
+    tilt = tilt - np.nanmedian(tilt)
+    width = np.where(mask, maps["fwhm_mu"], np.nan)
+    if layers is None:
+        layers = np.linspace(0, len(z) - 1, 5).astype(int)[1:4]
+    extent = [transverse[0], transverse[-1], along[0], along[-1]]
+    fig, axes = plt.subplots(
+        2, len(layers), figsize=(5 * len(layers), 7), squeeze=False
+    )
+    for col, layer in enumerate(layers):
+        for row, (image, cmap, limits, label) in enumerate(
+            [
+                (tilt, "coolwarm", (-tilt_range, tilt_range), r"$\Delta\mu$"),
+                (width, "viridis", fwhm_range, r"FWHM $\mu$"),
+            ]
+        ):
+            ax = axes[row][col]
+            shown = ax.imshow(
+                image[layer],
+                origin="lower",
+                aspect="auto",
+                cmap=cmap,
+                vmin=limits[0],
+                vmax=limits[1],
+                extent=extent,
+            )
+            fig.colorbar(shown, ax=ax, shrink=0.8, label="deg")
+            ax.set_title(f"{label}, z = {z[layer]:.0f} um")
+            ax.set_xlabel("transverse (um)")
+            ax.set_ylabel("along the beam (um)")
+            if along_beam_limit is not None:
+                ax.set_ylim(-along_beam_limit, along_beam_limit)
+    fig.tight_layout()
+    fig.savefig(output, dpi=80)
+    plt.close(fig)
+    return {"along_beam_extent_um": float(along[lit[-1]] - along[lit[0]])}
+
+
+def layer_projection(
+    stack_path,
+    pixel_um,
+    output,
+    strain_range=2e-4,
+    tilt_range=0.05,
+):
+    """
+    Maps averaged along the beam (layer vs transverse), from the
+    row-summed moments (``dfxm.layers.column_projection``): a rigid
+    vertical motion of the line image between scans cancels. Strain
+    panel only for a 2theta stack.
+
+    :param stack_path: file written by ``scripts/run_layer_stack.py``
+    :param pixel_um: effective pixel size (um)
+    :param output: PNG path
+    :param strain_range: colour limit of the strain map
+    :param tilt_range: colour limit of the tilt map (deg)
+    :return: dict of statistics (strain IQR, tilt step p90 - p10)
+    """
+
+    with h5py.File(stack_path, "r") as f:
+        has_strain = "com_obpitch" in f["maps"]
+    keys = ["intensity", "com_mu"] + (["com_obpitch"] if has_strain else [])
+    maps, positions, _ = load_stack(stack_path, keys)
+    z = (positions - positions.mean()) * 1e3
+    summed = np.nan_to_num(maps["intensity"]).sum(axis=1)
+    valid = summed > 0.2 * np.median(summed[summed > 0])
+    tilt = np.where(valid, column_projection(maps, "com_mu"), np.nan)
+    tilt = tilt - np.nanmedian(tilt)
+    low, high = np.nanpercentile(tilt, [10, 90])
+    statistics = {"tilt_step_p90_p10": float(high - low)}
+    panels = [
+        (np.log10(summed + 1), "gray", None, "log intensity"),
+        (tilt, "coolwarm", (-tilt_range, tilt_range), r"$\Delta\mu$ (deg)"),
+    ]
+    if has_strain:
+        two_theta = np.where(
+            valid, column_projection(maps, "com_obpitch"), np.nan
+        )
+        strain = axial_strain_from_two_theta(
+            two_theta, np.nanmedian(two_theta)
+        )
+        statistics["strain_iqr"] = float(interquartile(strain))
+        panels.append(
+            (
+                strain * 1e4,
+                "coolwarm",
+                (-strain_range * 1e4, strain_range * 1e4),
+                r"axial strain $\times 10^4$",
+            )
+        )
+    extent = [0, summed.shape[1] * pixel_um, z[0], z[-1]]
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(6 * len(panels), 4), squeeze=False
+    )
+    for ax, (image, cmap, limits, title) in zip(axes[0], panels):
+        kwargs = (
+            {} if limits is None else {"vmin": limits[0], "vmax": limits[1]}
+        )
+        shown = ax.imshow(
+            image,
+            origin="lower",
+            aspect="auto",
+            cmap=cmap,
+            extent=extent,
+            **kwargs,
+        )
+        fig.colorbar(shown, ax=ax, shrink=0.9)
+        ax.set_title(title + ", averaged along the beam")
+        ax.set_xlabel("transverse (um)")
+        ax.set_ylabel("z (um)")
     fig.tight_layout()
     fig.savefig(output, dpi=80)
     plt.close(fig)
