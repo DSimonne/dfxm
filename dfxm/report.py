@@ -8,8 +8,11 @@ writes one PNG; nothing experiment-specific is hard coded.
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.stats import ks_2samp
 
 from dfxm.grain import (
+    autocorrelation_length,
+    directional_misorientation,
     distribution_2d,
     gnd_density_from_kam,
     grain_mask,
@@ -719,3 +722,101 @@ def layer_projection(
     fig.savefig(output, dpi=80)
     plt.close(fig)
     return statistics
+
+
+def state_statistics(
+    paths,
+    labels,
+    magnification,
+    pixel_um,
+    row_stretch,
+    output,
+    binning=4,
+):
+    """
+    Compare conditions statistically when fields are not registered
+    (after Zelenika et al., arXiv:2406.08468): distributions of the local
+    mu FWHM and of the neighbour misorientation per um (both tilts),
+    autocorrelation lengths of the mu tilt, KS distances to the first
+    condition.
+
+    :param paths: moment files (mosaicity series), first = reference
+    :param labels: one label per file
+    :param magnification: ``"2x"`` or ``"10x"`` (mask rule)
+    :param pixel_um: effective pixel size (um)
+    :param row_stretch: sample length of one row / one column (e.g.
+        1 / sin(theta) for a symmetric reflection box beam)
+    :param output: PNG path
+    :param binning: block size before the misorientation (pixels)
+    :return: list of dicts of statistics per condition
+    """
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.2))
+    rows = []
+    reference = None
+    for path, label in zip(paths, labels):
+        maps, _, _ = load_maps(path)
+        mask, _ = grain_mask(maps, magnification)
+        width = maps["fwhm_mu"][mask]
+        width = width[np.isfinite(width)]
+        binned_mask = _binned_mean(mask.astype(float), binning) > 0.99
+        tilt_mu = _binned_mean(np.where(mask, maps["com_mu"], np.nan), binning)
+        tilt_chi = _binned_mean(
+            np.where(mask, maps["com_chi"], np.nan), binning
+        )
+        along_rows, along_columns = directional_misorientation(
+            tilt_mu, binned_mask, tilt_chi
+        )
+        step = pixel_um * binning
+        per_um = along_columns / step * 1e3  # mdeg per um, columns
+        length_rows, length_columns = autocorrelation_length(
+            tilt_mu, binned_mask
+        )
+        row = {
+            "label": label,
+            "fwhm_median": float(np.median(width)),
+            "fwhm_iqr": float(interquartile(width)),
+            "misorientation_columns_mdeg_per_um": float(np.median(per_um)),
+            "misorientation_rows_mdeg_per_um": float(
+                np.median(along_rows) / (step * row_stretch) * 1e3
+            ),
+            "acf_rows_um": float(length_rows * step * row_stretch),
+            "acf_columns_um": float(length_columns * step),
+        }
+        if reference is None:
+            reference = (width, per_um)
+        else:
+            row["ks_fwhm"] = float(ks_2samp(reference[0], width).statistic)
+            row["ks_misorientation"] = float(
+                ks_2samp(reference[1], per_um).statistic
+            )
+        rows.append(row)
+        bins = np.logspace(-2, 0, 60)
+        axes[0].hist(
+            width, bins=bins, histtype="step", density=True, label=label
+        )
+        axes[1].hist(
+            per_um,
+            bins=np.logspace(-1, 1.5, 60),
+            histtype="step",
+            density=True,
+            label=label,
+        )
+    for ax, title in zip(
+        axes[:2],
+        [r"local FWHM $\mu$ (deg)", "neighbour misorientation (mdeg/um)"],
+    ):
+        ax.set_xscale("log")
+        ax.set_xlabel(title)
+        ax.legend(fontsize=8)
+    x = np.arange(len(rows))
+    axes[2].bar(x - 0.2, [r["acf_rows_um"] for r in rows], 0.4, label="rows")
+    axes[2].bar(
+        x + 0.2, [r["acf_columns_um"] for r in rows], 0.4, label="columns"
+    )
+    axes[2].set_xticks(x, [r["label"] for r in rows])
+    axes[2].set_ylabel("tilt autocorrelation length (um, sample)")
+    axes[2].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(output, dpi=90)
+    plt.close(fig)
+    return rows

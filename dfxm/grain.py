@@ -168,3 +168,76 @@ def gnd_density_from_kam(kam_deg, burgers_m, step_m):
     :return: density (m^-2)
     """
     return 2 * np.deg2rad(kam_deg) / (burgers_m * step_m)
+
+
+def directional_misorientation(
+    tilt_a,
+    mask,
+    tilt_b=None,
+):
+    """
+    Absolute misorientation between nearest neighbours, along the rows
+    (axis 0) and along the columns (axis 1) separately.
+
+    With two tilt maps the misorientation is sqrt(da^2 + db^2). Keeping
+    the two image directions apart matters when they have different
+    sample-frame steps (oblique projections: a reflection box beam
+    stretches the rows by 1 / sin(theta) on the surface).
+
+    :param tilt_a: first tilt map (deg), e.g. COM of mu
+    :param mask: valid pixels
+    :param tilt_b: optional second tilt map (deg), e.g. COM of chi
+    :return: (values along axis 0, values along axis 1), 1D arrays (deg)
+    """
+    result = []
+    for axis in (0, 1):
+        da = np.diff(tilt_a, axis=axis)
+        both = np.logical_and(
+            np.take(mask, range(mask.shape[axis] - 1), axis=axis),
+            np.take(mask, range(1, mask.shape[axis]), axis=axis),
+        )
+        if tilt_b is not None:
+            db = np.diff(tilt_b, axis=axis)
+            value = np.sqrt(da**2 + db**2)
+        else:
+            value = np.abs(da)
+        value = value[both]
+        result.append(value[np.isfinite(value)])
+    return tuple(result)
+
+
+def autocorrelation_length(
+    image,
+    mask,
+    level=1 / np.e,
+):
+    """
+    Distance (pixels) at which the autocorrelation of a map, inside the
+    mask, falls below ``level`` along the rows and along the columns.
+
+    The map minus its masked mean is set to 0 outside the mask; the
+    autocorrelation (FFT, zero padded) is normalised by the overlap of
+    the mask with itself.
+
+    :param image: map (e.g. a tilt COM)
+    :param mask: valid pixels
+    :param level: fraction of the zero-lag value
+    :return: (length along axis 0, length along axis 1) in pixels
+    """
+    values = np.where(mask & np.isfinite(image), image, np.nan)
+    values = np.nan_to_num(values - np.nanmean(values))
+    weights = (mask & np.isfinite(image)).astype(float)
+    shape = [2 * n for n in values.shape]
+    spectrum = np.fft.rfft2(values, shape)
+    overlap = np.fft.irfft2(np.abs(np.fft.rfft2(weights, shape)) ** 2, shape)
+    correlation = np.fft.irfft2(np.abs(spectrum) ** 2, shape)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        correlation = correlation / np.where(overlap > 0.5, overlap, np.nan)
+    correlation = correlation / correlation[0, 0]
+    lengths = []
+    for axis in (0, 1):
+        profile = correlation[:, 0] if axis == 0 else correlation[0, :]
+        half = profile[: values.shape[axis]]
+        below = np.nonzero(half < level)[0]
+        lengths.append(float(below[0]) if below.size else np.nan)
+    return tuple(lengths)

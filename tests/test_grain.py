@@ -82,3 +82,18 @@ def test_front_points_recover_a_plane():
     expected = np.array([-0.5, 0.0, 1.0]) / np.sqrt(1.25)
     np.testing.assert_allclose(np.abs(normal @ expected), 1, atol=1e-3)
     assert rms < 3
+
+
+def test_directional_misorientation_and_autocorrelation():
+    """A gradient along the columns only; a known correlation length."""
+    from dfxm.grain import autocorrelation_length, directional_misorientation
+
+    tilt = np.tile(np.arange(30) * 0.01, (20, 1))
+    mask = np.ones(tilt.shape, dtype=bool)
+    along_rows, along_columns = directional_misorientation(tilt, mask)
+    np.testing.assert_allclose(along_rows, 0)
+    np.testing.assert_allclose(along_columns, 0.01)
+    rng = np.random.default_rng(1)
+    noise = rng.normal(size=(128, 128))
+    rows, columns = autocorrelation_length(noise, np.ones_like(noise, bool))
+    assert rows <= 2 and columns <= 2
