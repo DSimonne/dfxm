@@ -64,3 +64,21 @@ def test_sample_axes_foreshortening():
 
     _, along, _ = sample_axes((2, 3, 4), [0.0, 0.01], 1.0, 45.0, 0)
     np.testing.assert_allclose(along, [0.0, 1.0, 2.0])
+
+
+def test_front_points_recover_a_plane():
+    """A tilt step across the plane z = 0.5 along + 10 is recovered."""
+    from dfxm.layers import fit_plane, front_points
+
+    z = np.linspace(-49.5, 50.5, 21)
+    along = np.linspace(-20, 20, 24)
+    transverse = np.linspace(0, 90, 192)
+    zz, aa, _ = np.meshgrid(z, along, transverse, indexing="ij")
+    stack = np.where(zz > 0.5 * aa + 10, 1.0, -1.0)
+    points = front_points(
+        stack, (z, along, transverse), row_block=1, column_block=16, level=0.0
+    )
+    normal, rms = fit_plane(points)
+    expected = np.array([-0.5, 0.0, 1.0]) / np.sqrt(1.25)
+    np.testing.assert_allclose(np.abs(normal @ expected), 1, atol=1e-3)
+    assert rms < 3

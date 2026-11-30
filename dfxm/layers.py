@@ -142,3 +142,68 @@ def line_position_vs_outer(
             ]
         )
     return np.array(result)
+
+
+def front_points(
+    stack,
+    axes,
+    row_block=12,
+    column_block=96,
+    level=None,
+):
+    """
+    3D points where a map crosses a level along the layer axis.
+
+    For each block of rows and columns, the block median of the map is
+    followed through the layers; a single crossing of ``level`` (default
+    the map median) gives one point, linearly interpolated in z.
+
+    :param stack: map (layer, row, column), NaN outside the sample
+    :param axes: (z, along-beam, transverse) from ``sample_axes`` (um)
+    :param row_block: rows per block
+    :param column_block: columns per block
+    :param level: crossing level (default the median of the map)
+    :return: array (points, 3): along-beam, transverse, z (um)
+    """
+    z, along, transverse = axes
+    if level is None:
+        level = np.nanmedian(stack)
+    points = []
+    for row in range(0, stack.shape[1] - row_block + 1, row_block):
+        for col in range(0, stack.shape[2] - column_block + 1, column_block):
+            block = stack[:, row : row + row_block, col : col + column_block]
+            with np.errstate(all="ignore"):
+                profile = np.nanmedian(block, axis=(1, 2)) - level
+            valid = np.isfinite(profile)
+            if valid.sum() < 3:
+                continue
+            values = profile[valid]
+            heights = z[valid]
+            crossings = np.nonzero(np.diff(np.sign(values)) != 0)[0]
+            if len(crossings) != 1:
+                continue
+            i = crossings[0]
+            fraction = values[i] / (values[i] - values[i + 1])
+            height = heights[i] + (heights[i + 1] - heights[i]) * fraction
+            points.append(
+                (
+                    along[row + row_block // 2],
+                    transverse[col + column_block // 2],
+                    height,
+                )
+            )
+    return np.array(points).reshape(-1, 3)
+
+
+def fit_plane(points):
+    """
+    Least-squares plane z = a * along + b * transverse + c.
+
+    :param points: array (n, 3) from ``front_points``
+    :return: unit normal (along, transverse, z), rms residual of z (um)
+    """
+    design = np.c_[points[:, 0], points[:, 1], np.ones(len(points))]
+    coef, *_ = np.linalg.lstsq(design, points[:, 2], rcond=None)
+    rms = float(np.std(points[:, 2] - design @ coef))
+    normal = np.array([-coef[0], -coef[1], 1.0])
+    return normal / np.linalg.norm(normal), rms
