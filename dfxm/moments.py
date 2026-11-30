@@ -178,6 +178,53 @@ class DFXMSeries:
                     frame = self._prepare(data[i])
                     yield number, outer, float(inner[i]), frame
 
+    def subset(self, keep):
+        """
+        Copy of the series restricted to some of its scans.
+
+        Used to split repeated scans into independent halves (noise floor
+        of the moments) or to drop scans.
+
+        :param keep: indices into ``self.scans`` (e.g. ``slice(0, None, 2)``)
+        :return: new ``DFXMSeries`` with the same settings
+        """
+        import copy
+
+        other = copy.copy(self)
+        other.scans = list(np.asarray(self.scans, dtype=object)[keep])
+        other.scans = [tuple(scan) for scan in other.scans]
+        other.background = None
+        other.background_noise = None
+        other.peak_counts = None
+        other.maps = {}
+        return other
+
+    def binned_stack(self, threshold_sigma=5.0):
+        """
+        Thresholded, background-subtracted counts as one array.
+
+        Shape (outer steps, frames per scan, rows, columns): the full
+        rocking curve of every pixel, for per-pixel peak analysis. Use a
+        binning and an ROI that keep it in memory.
+
+        :param threshold_sigma: noise threshold (per-pixel background
+            spread)
+        :return: float32 array
+        """
+        if self.background is None:
+            self.estimate_background()
+        threshold = threshold_sigma * np.maximum(self.background_noise, 1)
+        n_frames = None
+        frames = []
+        for _, _, _, frame in self.iter_frames():
+            counts = frame - self.background
+            counts[counts < threshold] = 0
+            frames.append(counts.astype(np.float32))
+        n_outer = len(self.scans)
+        n_frames = len(frames) // n_outer
+        stack = np.stack(frames[: n_outer * n_frames])
+        return stack.reshape(n_outer, n_frames, *stack.shape[1:])
+
     def estimate_background(
         self,
         n_edge=3,

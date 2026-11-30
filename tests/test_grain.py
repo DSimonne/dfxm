@@ -97,3 +97,34 @@ def test_directional_misorientation_and_autocorrelation():
     noise = rng.normal(size=(128, 128))
     rows, columns = autocorrelation_length(noise, np.ones_like(noise, bool))
     assert rows <= 2 and columns <= 2
+
+
+def test_count_rocking_peaks_two_subgrains():
+    """A pixel with two separated Gaussian peaks counts 2, one counts 1."""
+    from dfxm.grain import count_rocking_peaks
+
+    outer, inner = np.meshgrid(np.arange(20), np.arange(30), indexing="ij")
+    single = np.exp(-((outer - 10) ** 2 + (inner - 15) ** 2) / 8)
+    double = single + 0.7 * np.exp(
+        -((outer - 10) ** 2 + (inner - 25) ** 2) / 8
+    )
+    stack = np.zeros((20, 30, 1, 2))
+    stack[:, :, 0, 0] = single
+    stack[:, :, 0, 1] = double
+    n_peaks, separation = count_rocking_peaks(stack, np.ones((1, 2), bool))
+    assert list(n_peaks[0]) == [1, 2]
+    np.testing.assert_allclose(separation[0, 1], 10, atol=1)
+
+
+def test_orientation_clusters_finds_two_domains():
+    """Two well separated orientation populations give k = 2."""
+    from dfxm.grain import orientation_clusters
+
+    rng = np.random.default_rng(1)
+    a = np.r_[rng.normal(0, 0.01, 500), rng.normal(0.2, 0.01, 500)]
+    b = np.r_[rng.normal(0, 0.01, 500), rng.normal(0.1, 0.01, 500)]
+    result = orientation_clusters(
+        a.reshape(20, 50), b.reshape(20, 50), np.ones((20, 50), bool)
+    )
+    assert result["k"] == 2
+    np.testing.assert_allclose(sorted(result["fractions"]), [0.5, 0.5])

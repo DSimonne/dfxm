@@ -241,3 +241,105 @@ def autocorrelation_length(
         below = np.nonzero(half < level)[0]
         lengths.append(float(below[0]) if below.size else np.nan)
     return tuple(lengths)
+
+
+def count_rocking_peaks(
+    stack,
+    mask,
+    min_fraction=0.2,
+    min_distance=2,
+    smooth=1.0,
+):
+    """
+    Number of separate maxima in each pixel's 2D rocking curve.
+
+    For every masked pixel, the (outer, inner) intensity is smoothed by a
+    Gaussian of ``smooth`` steps and its local maxima above
+    ``min_fraction`` of the pixel maximum, at least ``min_distance`` steps
+    apart, are counted. Two or more peaks in one pixel mean two
+    diffracting volumes with different orientations along the beam path
+    (e.g. subgrains seen in projection), which a single COM and FWHM
+    merge into one broad curve.
+
+    :param stack: (outer, inner, rows, columns) from ``binned_stack``
+    :param mask: (rows, columns) pixels to analyse
+    :param min_fraction: smallest peak height relative to the maximum
+    :param min_distance: smallest separation between peaks (steps)
+    :param smooth: Gaussian sigma in steps (0: none)
+    :return: number of peaks (rows, columns; 0 outside the mask), and the
+        separation of the two strongest peaks in steps (NaN if one peak)
+    """
+    from scipy.ndimage import gaussian_filter
+    from skimage.feature import peak_local_max
+
+    rows, columns = mask.shape
+    n_peaks = np.zeros((rows, columns), dtype=np.int16)
+    separation = np.full((rows, columns), np.nan, dtype=np.float32)
+    for row, column in zip(*np.nonzero(mask)):
+        curve = stack[:, :, row, column]
+        if smooth > 0:
+            curve = gaussian_filter(curve, smooth)
+        top = curve.max()
+        if top <= 0:
+            continue
+        peaks = peak_local_max(
+            curve,
+            min_distance=min_distance,
+            threshold_abs=min_fraction * top,
+            exclude_border=False,
+        )
+        n_peaks[row, column] = len(peaks)
+        if len(peaks) >= 2:
+            heights = curve[peaks[:, 0], peaks[:, 1]]
+            first, second = peaks[np.argsort(heights)[::-1][:2]]
+            separation[row, column] = np.hypot(*(first - second))
+    return n_peaks, separation
+
+
+def orientation_clusters(
+    tilt_a,
+    tilt_b,
+    mask,
+    max_clusters=8,
+    max_points=20000,
+    seed=0,
+):
+    """
+    Sub-domains in orientation space: Gaussian mixtures on the per-pixel
+    (tilt_a, tilt_b) COM pairs, number of components chosen by the
+    Bayesian information criterion (as darfix's sub-domain clustering
+    groups COM pairs, with k chosen from the data instead of by hand).
+
+    :param tilt_a: first tilt map (deg)
+    :param tilt_b: second tilt map (deg)
+    :param mask: valid pixels
+    :param max_clusters: largest number of components tried
+    :param max_points: pixels used for the fits (random subset)
+    :param seed: random seed
+    :return: dict with ``labels`` (rows, columns; -1 outside), ``k``,
+        ``bic`` (per k), component ``means`` (deg) and pixel ``fractions``
+    """
+    from sklearn.mixture import GaussianMixture
+
+    valid = mask & np.isfinite(tilt_a) & np.isfinite(tilt_b)
+    points = np.c_[tilt_a[valid], tilt_b[valid]]
+    rng = np.random.default_rng(seed)
+    fit_points = points
+    if len(points) > max_points:
+        fit_points = points[rng.choice(len(points), max_points, replace=False)]
+    models = []
+    for k in range(1, max_clusters + 1):
+        model = GaussianMixture(k, covariance_type="full", random_state=seed)
+        models.append(model.fit(fit_points))
+    bic = np.array([model.bic(fit_points) for model in models])
+    best = models[int(np.argmin(bic))]
+    labels = np.full(mask.shape, -1, dtype=np.int16)
+    labels[valid] = best.predict(points)
+    fractions = np.bincount(labels[valid], minlength=best.n_components)
+    return {
+        "labels": labels,
+        "k": best.n_components,
+        "bic": bic,
+        "means": best.means_,
+        "fractions": fractions / fractions.sum(),
+    }
