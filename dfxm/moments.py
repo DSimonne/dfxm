@@ -14,6 +14,8 @@ J. Synchrotron Rad. 30, 527).
 """
 
 import datetime
+import itertools
+import json
 import re
 
 import h5py
@@ -33,6 +35,11 @@ class DFXMSeries:
     :param detector: detector dataset in ``measurement``
     :param binning: square pixel binning applied on the fly (1 = none)
     :param roi: optional detector ROI ``(y0, y1, x0, x1)`` before binning
+    :param shift_rates: image motion on the detector, full-resolution
+        pixels per degree, ``{"outer": (dy, dx), "inner": (dy, dx)}``
+        (from ``measure_outer_shifts``); frames are moved back into one
+        sample frame before the moments (background subtracted first, in
+        the detector frame). Empty: no correction.
     :param scan_pattern: regex for the scan names of the series, with one
         optional group giving the scan order (a scan whose group did not
         match counts as 1); default ``<series>_(\d+)\.1$``. Example for
@@ -50,9 +57,12 @@ class DFXMSeries:
         binning=1,
         roi=None,
         scan_pattern=None,
+        shift_rates=None,
     ):
         self.master_file = master_file
         self.scan_pattern = scan_pattern
+        self.shift_rates = shift_rates or {}
+        self._shift_references = None
         self.series = series
         self.outer_motor = outer_motor
         self.inner_motor = inner_motor
@@ -216,14 +226,130 @@ class DFXMSeries:
         threshold = threshold_sigma * np.maximum(self.background_noise, 1)
         n_frames = None
         frames = []
-        for _, _, _, frame in self.iter_frames():
+        for _, outer, inner, frame in self.iter_frames():
             counts = frame - self.background
             counts[counts < threshold] = 0
+            counts, _ = self._to_sample_frame(counts, outer, inner)
             frames.append(counts.astype(np.float32))
         n_outer = len(self.scans)
         n_frames = len(frames) // n_outer
         stack = np.stack(frames[: n_outer * n_frames])
         return stack.reshape(n_outer, n_frames, *stack.shape[1:])
+
+    def _references(self):
+        """Outer and inner reference angles of the shift correction."""
+        if self._shift_references is None:
+            self._shift_references = (
+                float(np.median(self.outer_values)),
+                self._inner_median(),
+            )
+        return self._shift_references
+
+    def _to_sample_frame(self, image, outer, inner):
+        """
+        Move one (background-subtracted) frame into the sample frame.
+
+        Integer shift by the motion predicted from ``shift_rates`` at
+        this (outer, inner) position, zero outside the moved image.
+
+        :return: shifted image, boolean map of pixels that received data
+        """
+        valid = np.ones(image.shape, dtype=bool)
+        if not self.shift_rates:
+            return image, valid
+        outer_reference, inner_reference = self._references()
+        dy = dx = 0.0
+        for key, delta in (
+            ("outer", outer - outer_reference),
+            ("inner", inner - inner_reference),
+        ):
+            rate = self.shift_rates.get(key, (0.0, 0.0))
+            dy += rate[0] * delta
+            dx += rate[1] * delta
+        dy = round(-dy / self.binning)
+        dx = round(-dx / self.binning)
+        return _shift_integer(image, dy, dx), _shift_integer(valid, dy, dx)
+
+    def measure_outer_shifts(
+        self,
+        binning=2,
+        high_pass=10,
+        frame_step=2,
+        level=0.15,
+        border=50,
+    ):
+        """
+        Image motion between consecutive scans of the series.
+
+        Sums every ``frame_step``-th frame of each scan (binned), keeps the
+        scans whose summed intensity exceeds ``level`` of the range above
+        the median, and phase-correlates consecutive kept scans on their
+        high-passed log images. A real motion gives the same shift per
+        degree for every pair and a correlation clearly above the
+        unshifted one; orientation contrast alone does not.
+
+        :param binning: binning of the summed images
+        :param high_pass: Gaussian sigma removed from the log image (px)
+        :param frame_step: frames summed per scan
+        :param level: fraction of the intensity range for "strong" scans
+        :param border: pixels (binned) excluded at the edges
+        :return: dict: per pair (outer step, dy, dx in full-resolution
+            pixels, correlation after and before), median rate (px/deg)
+        """
+        from scipy.ndimage import gaussian_filter
+        from skimage.registration import phase_cross_correlation
+
+        def high_passed(image):
+            log = np.log10(np.clip(image, 1, None))
+            detail = log - gaussian_filter(log, high_pass)
+            detail = detail[border:-border, border:-border]
+            return (detail - detail.mean()) / detail.std()
+
+        sums = []
+        with h5py.File(self.master_file, "r") as f:
+            for _, name, _ in self.scans:
+                data = f[name]["measurement"][self.detector]
+                total = None
+                for i in range(0, data.shape[0], frame_step):
+                    frame = np.asarray(data[i], dtype=np.float32)
+                    ny = frame.shape[0] // binning * binning
+                    nx = frame.shape[1] // binning * binning
+                    frame = (
+                        frame[:ny, :nx]
+                        .reshape(
+                            ny // binning, binning, nx // binning, binning
+                        )
+                        .mean(axis=(1, 3))
+                    )
+                    total = frame if total is None else total + frame
+                sums.append(total)
+        intensity = np.array([image.sum() for image in sums])
+        base = np.median(intensity)
+        cut = base + level * (intensity.max() - base)
+        strong = [i for i in range(len(sums)) if intensity[i] > cut]
+        pairs = []
+        outers = self.outer_values
+        for first, second in itertools.pairwise(strong):
+            a = high_passed(sums[first])
+            b = high_passed(sums[second])
+            shift, _, _ = phase_cross_correlation(
+                a, b, upsample_factor=10, normalization=None
+            )
+            moved = np.roll(b, tuple(np.round(shift).astype(int)), (0, 1))
+            after = np.corrcoef(a.ravel(), moved.ravel())[0, 1]
+            before = np.corrcoef(a.ravel(), b.ravel())[0, 1]
+            step = outers[second] - outers[first]
+            # phase_cross_correlation gives the shift to apply to b; the
+            # image moved by minus that between the two scans
+            pairs.append(
+                (step, -shift[0] * binning, -shift[1] * binning, after, before)
+            )
+        pairs = np.array(pairs).reshape(-1, 5)
+        rates = (
+            np.median(pairs[:, 1] / pairs[:, 0]) if len(pairs) else np.nan,
+            np.median(pairs[:, 2] / pairs[:, 0]) if len(pairs) else np.nan,
+        )
+        return {"pairs": pairs, "rate": rates, "strong_scans": strong}
 
     def estimate_background(
         self,
@@ -263,8 +389,11 @@ class DFXMSeries:
         if self.background is None:
             self.estimate_background()
         peak = np.zeros(self.background.shape, dtype=np.float32)
-        for *_, frame in self.iter_frames():
-            np.maximum(peak, frame - self.background, out=peak)
+        for _, outer, inner, frame in self.iter_frames():
+            moved, _ = self._to_sample_frame(
+                frame - self.background, outer, inner
+            )
+            np.maximum(peak, moved, out=peak)
         self.peak_counts = peak
         return peak
 
@@ -297,12 +426,13 @@ class DFXMSeries:
         if self.background is None:
             self.estimate_background()
         noise = np.maximum(self.background_noise, 1)
+        # noise cut in the detector frame, relative cut in the sample frame
         threshold = threshold_sigma * noise
+        relative = None
         if relative_threshold > 0:
             if getattr(self, "peak_counts", None) is None:
                 self.find_peak_counts()
             relative = relative_threshold * self.peak_counts
-            threshold = np.maximum(threshold, relative)
         self.thresholds = {
             "threshold_sigma": threshold_sigma,
             "relative_threshold": relative_threshold,
@@ -321,11 +451,18 @@ class DFXMSeries:
         }  # fmt: skip
         peak_value = np.zeros(shape, dtype=np.float32)
         n_saturated = np.zeros(shape, dtype=np.int32)
+        coverage = np.zeros(shape, dtype=np.int32)
+        n_frames = 0
         records = []
         for number, outer, inner, frame in self.iter_frames():
             n_saturated += frame >= saturation
             counts = frame - self.background
             counts[counts < threshold] = 0
+            counts, valid = self._to_sample_frame(counts, outer, inner)
+            if relative is not None:
+                counts[counts < relative] = 0
+            coverage += valid
+            n_frames += 1
             np.maximum(peak_value, counts, out=peak_value)
             weights = counts.astype(np.float64)
             acc["s0"] += weights
@@ -340,6 +477,9 @@ class DFXMSeries:
         self.maps = self._moments_to_maps(acc)
         self.maps["peak_counts"] = peak_value
         self.maps["n_saturated"] = n_saturated
+        self.maps["coverage"] = (coverage / max(n_frames, 1)).astype(
+            np.float32
+        )
         return self.maps
 
     def _inner_median(self):
@@ -402,6 +542,9 @@ class DFXMSeries:
             for key, value in self.thresholds.items():
                 f.attrs[key] = value
             f.attrs["n_background_frames"] = self.n_background_frames
+            f.attrs["shift_rates"] = json.dumps(
+                {k: list(v) for k, v in self.shift_rates.items()}
+            )
             f.attrs["skipped_scans"] = [
                 f"{name}: {reason}" for name, reason in self.skipped
             ]
@@ -443,3 +586,17 @@ def axial_strain_from_two_theta(
     theta = np.deg2rad(np.asarray(two_theta) / 2)
     theta_reference = np.deg2rad(two_theta_reference / 2)
     return np.sin(theta_reference) / np.sin(theta) - 1
+
+
+def _shift_integer(image, dy, dx):
+    """Shift an image by whole pixels, filling with zeros (no wrap)."""
+    out = np.zeros_like(image)
+    ny, nx = image.shape
+    if abs(dy) >= ny or abs(dx) >= nx:
+        return out
+    source_y = slice(max(0, -dy), ny - max(0, dy))
+    target_y = slice(max(0, dy), ny - max(0, -dy))
+    source_x = slice(max(0, -dx), nx - max(0, dx))
+    target_x = slice(max(0, dx), nx - max(0, -dx))
+    out[target_y, target_x] = image[source_y, source_x]
+    return out
