@@ -105,3 +105,19 @@ def test_outer_shift_measured_and_corrected(tmp_path):
     # without correction each pixel mixes positions: chi COM varies across x
     inner = (slice(10, -10), slice(30, -30))
     assert np.nanstd(maps["com_chi"][inner]) < np.nanstd(raw["com_chi"][inner])
+
+
+def test_visible_outer_range_truncation():
+    """A fast-moving image: edge columns see only part of the outer scan."""
+    from dfxm.moments import untruncated_outer, visible_outer_range
+
+    outer = np.linspace(-0.1, 0.1, 21)
+    low, high = visible_outer_range(outer, (0, 1000.0), (4, 200))
+    # middle column sees +-0.1 deg (+-100 px), edge columns only one side
+    assert low[0, 100] == outer[0] and high[0, 99] == outer[-1]
+    assert low[0, 0] >= -1e-9  # column 0 is only seen at positive offsets
+    assert high[0, -1] <= 1e-9
+    com = np.zeros((4, 200))
+    fwhm = np.full((4, 200), 0.03)
+    keep = untruncated_outer(com, fwhm, low, high, margin=0.01)
+    assert keep[0, 100] and not keep[0, 0] and not keep[0, -1]

@@ -351,6 +351,100 @@ class DFXMSeries:
         )
         return {"pairs": pairs, "rate": rates, "strong_scans": strong}
 
+    def measure_inner_shifts(
+        self,
+        n_scans=3,
+        binning=2,
+        high_pass=10,
+        level=0.2,
+        border=50,
+    ):
+        """
+        Image motion with the inner (rocking) motor, within scans.
+
+        In the ``n_scans`` scans with the most intensity, consecutive
+        frames above ``level`` of the scan's intensity range are
+        phase-correlated on their high-passed log images; shifts are
+        returned per inner step (full-resolution pixels).
+
+        :param n_scans: number of scans used
+        :param binning: binning of the frames
+        :param high_pass: Gaussian sigma removed from the log image (px)
+        :param level: fraction of the scan's intensity range kept
+        :param border: pixels (binned) excluded at the edges
+        :return: dict: pairs (inner step, dy, dx, correlation after,
+            before) and the median rate (px/deg)
+        """
+        from scipy.ndimage import gaussian_filter
+        from skimage.registration import phase_cross_correlation
+
+        def high_passed(image):
+            log = np.log10(np.clip(image, 1, None))
+            detail = log - gaussian_filter(log, high_pass)
+            detail = detail[border:-border, border:-border]
+            return (detail - detail.mean()) / detail.std()
+
+        def binned(frame):
+            frame = np.asarray(frame, dtype=np.float32)
+            ny = frame.shape[0] // binning * binning
+            nx = frame.shape[1] // binning * binning
+            return (
+                frame[:ny, :nx]
+                .reshape(ny // binning, binning, nx // binning, binning)
+                .mean(axis=(1, 3))
+            )
+
+        pairs = []
+        with h5py.File(self.master_file, "r") as f:
+            totals = []
+            for _, name, _ in self.scans:
+                data = f[name]["measurement"][self.detector]
+                middle = data.shape[0] // 2
+                totals.append(float(np.asarray(data[middle]).sum()))
+            chosen = np.argsort(totals)[::-1][:n_scans]
+            for index in chosen:
+                name = self.scans[index][1]
+                measurement = f[name]["measurement"]
+                inner = measurement[self.inner_motor][()]
+                frames = [
+                    binned(measurement[self.detector][i])
+                    for i in range(len(inner))
+                ]
+                total = np.array([frame.sum() for frame in frames])
+                base = np.median(total)
+                strong = np.nonzero(
+                    total > base + level * (total.max() - base)
+                )[0]
+                for first, second in itertools.pairwise(strong):
+                    a = high_passed(frames[first])
+                    b = high_passed(frames[second])
+                    shift, _, _ = phase_cross_correlation(
+                        a, b, upsample_factor=10, normalization=None
+                    )
+                    moved = np.roll(
+                        b, tuple(np.round(shift).astype(int)), (0, 1)
+                    )
+                    after = np.corrcoef(a.ravel(), moved.ravel())[0, 1]
+                    before = np.corrcoef(a.ravel(), b.ravel())[0, 1]
+                    step = inner[second] - inner[first]
+                    pairs.append(
+                        (
+                            step,
+                            -shift[0] * binning,
+                            -shift[1] * binning,
+                            after,
+                            before,
+                        )
+                    )
+        pairs = np.array(pairs).reshape(-1, 5)
+        rates = tuple(
+            float(np.median(pairs[:, k] / pairs[:, 0]))
+            if len(pairs)
+            else np.nan
+            for k in (1, 2)
+        )
+        return {"pairs": pairs, "rate": rates}
+
     def estimate_background(
         self,
         n_edge=3,
@@ -586,6 +680,50 @@ def axial_strain_from_two_theta(
     theta = np.deg2rad(np.asarray(two_theta) / 2)
     theta_reference = np.deg2rad(two_theta_reference / 2)
     return np.sin(theta_reference) / np.sin(theta) - 1
+
+
+def visible_outer_range(outer_values, outer_rate, shape, binning=1):
+    """
+    Outer-motor range each sample-frame pixel was seen over.
+
+    When the image moves with the outer motor (``shift_rates["outer"]``),
+    a sample point leaves the detector for part of the outer scan and its
+    outer rocking curve is truncated: its outer COM is pulled toward the
+    seen range and its width shrinks. Same integer shifts as
+    ``DFXMSeries._to_sample_frame`` (reference = median outer value).
+
+    :param outer_values: outer-motor values of the series
+    :param outer_rate: (dy, dx) image motion, full-resolution px per unit
+    :param shape: map shape (rows, columns)
+    :param binning: binning of the maps
+    :return: lowest and highest outer value seen per pixel (NaN if never)
+    """
+    outer_values = np.sort(np.asarray(outer_values, dtype=float))
+    reference = float(np.median(outer_values))
+    low = np.full(shape, np.nan)
+    high = np.full(shape, np.nan)
+    for value in outer_values:
+        dy = round(-outer_rate[0] * (value - reference) / binning)
+        dx = round(-outer_rate[1] * (value - reference) / binning)
+        seen = _shift_integer(np.ones(shape, dtype=bool), dy, dx)
+        low[seen & np.isnan(low)] = value
+        high[seen] = value
+    return low, high
+
+
+def untruncated_outer(com, fwhm, low, high, margin):
+    """
+    Pixels whose outer peak (COM +- FWHM) lies inside the seen range.
+
+    :param com: outer COM map
+    :param fwhm: outer FWHM map
+    :param low: lowest outer value seen (``visible_outer_range``)
+    :param high: highest outer value seen
+    :param margin: extra margin at both ends (e.g. one outer step)
+    :return: boolean map
+    """
+    with np.errstate(invalid="ignore"):
+        return (com - fwhm >= low + margin) & (com + fwhm <= high - margin)
 
 
 def _shift_integer(image, dy, dx):
