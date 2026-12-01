@@ -227,8 +227,9 @@ def strain_maps(
     statistics = []
     for col, (path, label, magnification, pixel, d1) in enumerate(rows):
         maps, _, _ = load_maps(path)
-        mask, _ = grain_mask(maps, magnification)
         two_theta = maps["com_obpitch"]
+        mask, _ = grain_mask(maps, magnification)
+        mask &= np.isfinite(two_theta)  # blanked (truncated) pixels
         row_index = np.indices(two_theta.shape)[0]
         slope = geometric_two_theta_slope(pixel, d1)
         centre_row = np.median(row_index[mask])
