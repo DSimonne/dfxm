@@ -154,3 +154,15 @@ def test_repeat_noise_separates_smooth_and_pixel():
     result = repeat_noise(a, b, np.ones(shape, bool), "m")
     np.testing.assert_allclose(result["pixel_sigma"], 0.01, rtol=0.15)
     assert result["smooth_iqr"] > 0.3
+
+
+def test_grain_mask_keeps_largest_region_2x():
+    """A second bright object in a 2x field is not part of the grain."""
+    from dfxm.grain import grain_mask
+
+    intensity = np.full((100, 100), 10.0)
+    intensity[20:70, 20:80] = 1e4
+    intensity[90:95, 60:95] = 1e4
+    maps = {"intensity": intensity, "fwhm_mu": np.ones_like(intensity)}
+    mask, _ = grain_mask(maps, "2x")
+    assert mask[40, 40] and not mask[92, 70]

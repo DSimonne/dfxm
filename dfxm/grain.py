@@ -5,6 +5,7 @@ Work on the files written by ``dfxm.moments.DFXMSeries.save``.
 """
 
 import numpy as np
+from scipy import ndimage
 from skimage.filters import threshold_otsu
 
 from dfxm.moments import axial_strain_from_two_theta, load_maps
@@ -20,9 +21,11 @@ def grain_mask(
     Grain mask for one dataset, chosen from that dataset's own data.
 
     2x: the grain edge is inside the field, so Otsu on log10 intensity
-    (bimodal histogram: grain vs background). 10x: the field is inside
-    the grain, so keep pixels above 10 % of the median intensity (drops
-    only the dead/shadowed pixels).
+    (bimodal histogram: grain vs background), then the largest connected
+    region only (other diffracting objects in the field and isolated
+    hot pixels are not the grain). 10x: the field is inside the grain,
+    so keep pixels above 10 % of the median intensity (drops only the
+    dead/shadowed pixels).
 
     :param maps: dict from ``load_maps``
     :param magnification: ``"2x"`` or ``"10x"``
@@ -36,6 +39,11 @@ def grain_mask(
         threshold = 0.1 * np.median(positive)
     mask = intensity > threshold
     mask &= np.isfinite(maps["fwhm_mu"])
+    if magnification == "2x" and mask.any():
+        labels, _ = ndimage.label(mask)
+        sizes = np.bincount(labels.ravel())
+        sizes[0] = 0
+        mask = labels == np.argmax(sizes)
     return mask, threshold
 
 
