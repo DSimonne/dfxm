@@ -8,11 +8,14 @@ layer motor value in ``layer_positions``.
 
 Usage: python run_layer_stack.py <master> <output.h5> <prefix>
        <first_layer> <last_layer> <outer_motor> <layer_motor>
-       <y0> <y1> <scan_regex_suffix>
+       <y0> <y1> <scan_regex_suffix> [shift_rates_json]
 ``scan_regex_suffix`` follows ``<prefix>_<i>``, e.g. ``_(?:(\\d{4})_)?1\\.1$``
-or ``_(\\d+)\\.1$``.
+or ``_(\\d+)\\.1$``. ``shift_rates_json`` (optional), e.g.
+``'{"outer": [-3000, 0]}'``: image motion in full-resolution px per motor
+unit, removed in every layer (``DFXMSeries`` ``shift_rates``).
 """
 
+import json
 import re
 import sys
 import time
@@ -36,7 +39,8 @@ def main():
         y0,
         y1,
         suffix,
-    ) = sys.argv[1:]
+    ) = sys.argv[1:11]
+    shift_rates = json.loads(sys.argv[11]) if len(sys.argv) > 11 else None
     stacks = {}
     positions = []
     layers = []
@@ -50,6 +54,7 @@ def main():
                 outer_motor=outer_motor,
                 roi=(int(y0), int(y1), 0, None),
                 scan_pattern=re.escape(series) + suffix,
+                shift_rates=shift_rates,
             )
         except ValueError as error:
             print(f"{series}: {error}", flush=True)
@@ -74,6 +79,7 @@ def main():
         f.attrs["outer_motor"] = outer_motor
         f.attrs["layer_motor"] = layer_motor
         f.attrs["rows"] = (int(y0), int(y1))
+        f.attrs["shift_rates"] = json.dumps(shift_rates or {})
         f["layer_positions"] = np.array(positions)
         f["layers"] = np.array(layers)
         for key, value in stacks.items():
