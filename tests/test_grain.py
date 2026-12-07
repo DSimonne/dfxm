@@ -116,6 +116,19 @@ def test_count_rocking_peaks_two_subgrains():
     np.testing.assert_allclose(separation[0, 1], 10, atol=1)
 
 
+def test_count_rocking_peaks_border():
+    """A second maximum cut by the scan range counts only with border=True."""
+    from dfxm.grain import count_rocking_peaks
+
+    outer, inner = np.meshgrid(np.arange(20), np.arange(30), indexing="ij")
+    curve = np.exp(-((outer - 10) ** 2 + (inner - 12) ** 2) / 8)
+    curve = curve + 0.9 * np.exp(-((outer - 20) ** 2 + (inner - 12) ** 2) / 8)
+    stack = curve[:, :, None, None]
+    mask = np.ones((1, 1), bool)
+    assert count_rocking_peaks(stack, mask)[0][0, 0] == 2
+    assert count_rocking_peaks(stack, mask, border=False)[0][0, 0] == 1
+
+
 def test_orientation_clusters_finds_two_domains():
     """Two well separated orientation populations give k = 2."""
     from dfxm.grain import orientation_clusters

@@ -257,6 +257,7 @@ def count_rocking_peaks(
     min_fraction=0.2,
     min_distance=2,
     smooth=1.0,
+    border=True,
 ):
     """
     Number of separate maxima in each pixel's 2D rocking curve.
@@ -267,13 +268,16 @@ def count_rocking_peaks(
     apart, are counted. Two or more peaks in one pixel mean two
     diffracting volumes with different orientations along the beam path
     (e.g. subgrains seen in projection), which a single COM and FWHM
-    merge into one broad curve.
+    merge into one broad curve. A maximum on the first or last step of
+    either motor is usually a curve cut by the scan range, not a second
+    orientation: ``border=False`` does not count it.
 
     :param stack: (outer, inner, rows, columns) from ``binned_stack``
     :param mask: (rows, columns) pixels to analyse
     :param min_fraction: smallest peak height relative to the maximum
     :param min_distance: smallest separation between peaks (steps)
     :param smooth: Gaussian sigma in steps (0: none)
+    :param border: count maxima on the border of the angular window
     :return: number of peaks (rows, columns; 0 outside the mask), and the
         separation of the two strongest peaks in steps (NaN if one peak)
     """
@@ -296,6 +300,15 @@ def count_rocking_peaks(
             threshold_abs=min_fraction * top,
             exclude_border=False,
         )
+        if not border:
+            n_outer, n_inner = curve.shape
+            inside = (
+                (peaks[:, 0] > 0)
+                & (peaks[:, 0] < n_outer - 1)
+                & (peaks[:, 1] > 0)
+                & (peaks[:, 1] < n_inner - 1)
+            )
+            peaks = peaks[inside]
         n_peaks[row, column] = len(peaks)
         if len(peaks) >= 2:
             heights = curve[peaks[:, 0], peaks[:, 1]]
